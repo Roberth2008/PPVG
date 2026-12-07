@@ -1,8 +1,8 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, sendPasswordResetEmail, reload } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
-import { getFirestore, collection, doc, getDoc, getDocs, addDoc, setDoc, updateDoc, deleteDoc, query, where, serverTimestamp, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+import { getFirestore, collection, doc, getDoc, getDocs, addDoc, setDoc, updateDoc, deleteDoc, query, where, serverTimestamp, onSnapshot, writeBatch } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
 
-// Pegue aquí la configuración de su aplicación web de Firebase.
+// Configuración de Firebase
 const firebaseConfig = {
   apiKey: "AIzaSyCmlzCi-jnriEOnpApbjRP63BoCARF5ZGY",
   authDomain: "ppvg-7833f.firebaseapp.com",
@@ -19,9 +19,533 @@ let auth = null, db = null, user = null, profile = null;
 let plans = [], assignments = [], tracking = [], regionalUsers = [];
 let realtimeUnsubscribers = [];
 let realtimeProgress = [];
-const MODULES = ["PPVG", "PFP", "Control visitas general", "Control visitas", "Hoja de control"];
 const firebaseReady = Object.values(firebaseConfig).every(value => value && !value.startsWith("REEMPLAZAR"));
 
+// ═══════════════════════════════════════════════════════════════
+// GESTIÓN DINÁMICA DE ENCARGADOS / PROGRAMAS (4 PROVISIONALES)
+// ═══════════════════════════════════════════════════════════════
+const DEFAULT_OWNERS = [
+  { id: "encargado_1", name: "PPVG · Programa Vivamos la Guanacastequidad" },
+  { id: "encargado_2", name: "Coordinación Regional de Cultura y Identidad" },
+  { id: "encargado_3", name: "Asesoría Pedagógica de Estudios Sociales y Cívica" },
+  { id: "encargado_4", name: "Enlace Institucional de Participación Estudiantil" }
+];
+
+let ownersConfig = structuredClone(DEFAULT_OWNERS);
+let editingOwnerId = null;
+
+function sanitizeOwnersList(rawList) {
+  if (!Array.isArray(rawList) || !rawList.length) return structuredClone(DEFAULT_OWNERS);
+  const seen = new Set();
+  const clean = [];
+  rawList.forEach((item, idx) => {
+    if (!item) return;
+    const name = String(typeof item === "string" ? item : (item.name || "")).trim();
+    if (!name || seen.has(name.toLowerCase())) return;
+    seen.add(name.toLowerCase());
+    clean.push({
+      id: String(item.id || `encargado_${idx + 1}_${Date.now().toString(36)}`),
+      name
+    });
+  });
+  return clean.length ? clean : structuredClone(DEFAULT_OWNERS);
+}
+
+async function saveOwnersConfig() {
+  ownersConfig = sanitizeOwnersList(ownersConfig);
+  localStorage.setItem("ppvg_owners_config", JSON.stringify(ownersConfig));
+  renderAdminOwnersManager();
+  renderPlanOwnerSelect();
+  renderTrackingModuleFilter();
+  if (db && profile?.role === "admin") {
+    try {
+      await setDoc(doc(db, "ppvgSettings", "owners"), {
+        owners: ownersConfig,
+        updatedAt: serverTimestamp(),
+        updatedBy: user?.uid || "admin"
+      });
+    } catch (error) {
+      console.warn("Guardado local aplicado; revise permisos de ppvgSettings en Firestore:", error);
+      showToast("Guardado localmente. Verifique reglas de ppvgSettings en Firestore.");
+    }
+  }
+}
+
+async function loadOwnersConfig() {
+  try {
+    const cached = localStorage.getItem("ppvg_owners_config");
+    if (cached) ownersConfig = sanitizeOwnersList(JSON.parse(cached));
+  } catch {}
+
+  if (db) {
+    try {
+      const snap = await getDoc(doc(db, "ppvgSettings", "owners"));
+      if (snap.exists() && Array.isArray(snap.data().owners)) {
+        ownersConfig = sanitizeOwnersList(snap.data().owners);
+        localStorage.setItem("ppvg_owners_config", JSON.stringify(ownersConfig));
+      } else if (profile?.role === "admin") {
+        await setDoc(doc(db, "ppvgSettings", "owners"), {
+          owners: ownersConfig,
+          updatedAt: serverTimestamp(),
+          updatedBy: user?.uid || "admin"
+        });
+      }
+    } catch (error) {
+      console.warn("Usando encargados por defecto/local:", error);
+    }
+  }
+  renderAdminOwnersManager();
+  renderPlanOwnerSelect();
+  renderTrackingModuleFilter();
+}
+
+function renderPlanOwnerSelect(selectedValue = null) {
+  const select = $("planModule");
+  if (!select) return;
+  const current = selectedValue !== null ? selectedValue : select.value;
+  const options = ownersConfig.map(o => `<option value="${escapeHTML(o.name)}">${escapeHTML(o.name)}</option>`);
+  if (current && !ownersConfig.some(o => o.name === current)) {
+    options.unshift(`<option value="${escapeHTML(current)}">${escapeHTML(current)} (anterior)</option>`);
+  }
+  select.innerHTML = options.join("");
+  if (current) select.value = current;
+  else if (ownersConfig.length) select.value = ownersConfig[0].name;
+}
+
+function renderTrackingModuleFilter() {
+  const moduleSelect = $("moduleFilter");
+  if (!moduleSelect) return;
+  const currentModule = moduleSelect.value || "all";
+  const fromTracking = tracking.map(row => row.module).filter(Boolean);
+  const fromOwners = ownersConfig.map(o => o.name);
+  const allModules = [...new Set([...fromOwners, ...fromTracking])];
+  moduleSelect.innerHTML = '<option value="all">Todos los encargados</option>' +
+    allModules.map(m => `<option value="${escapeHTML(m)}">${escapeHTML(m)}</option>`).join("");
+  if (currentModule === "all" || allModules.includes(currentModule)) {
+    moduleSelect.value = currentModule;
+  } else {
+    moduleSelect.value = "all";
+  }
+}
+
+async function propagateOwnerRenameInFirestore(oldName, newName) {
+  if (!db || profile?.role !== "admin" || !oldName || !newName || oldName === newName) return;
+  try {
+    const batch = writeBatch(db);
+    let ops = 0;
+    plans.filter(p => (p.module || "") === oldName).forEach(p => {
+      batch.update(doc(db, "ppvgPlans", p.id), { module: newName, updatedAt: serverTimestamp() });
+      ops++;
+    });
+    assignments.filter(a => (a.module || "") === oldName).forEach(a => {
+      batch.update(doc(db, "ppvgAssignments", a.id), { module: newName, updatedAt: serverTimestamp() });
+      ops++;
+    });
+    if (ops > 0) await batch.commit();
+  } catch (err) {
+    console.warn("No se pudo propagar el renombre del encargado en registros existentes:", err);
+  }
+}
+
+function renderAdminOwnersManager() {
+  const container = $("adminOwnersList");
+  if (!container) return;
+
+  container.innerHTML = ownersConfig.map((owner, index) => {
+    const isEditing = editingOwnerId === owner.id;
+    const assignedTasksCount = plans.filter(p => (p.module || "") === owner.name).length;
+
+    if (isEditing) {
+      return `
+        <div class="admin-owner-item">
+          <div class="owner-inline-edit">
+            <input type="text" id="editOwnerInput_${escapeHTML(owner.id)}" value="${escapeHTML(owner.name)}" placeholder="Nombre del encargado" maxlength="140">
+            <button type="button" class="inline-save-btn" data-save-owner="${escapeHTML(owner.id)}">Guardar</button>
+            <button type="button" class="inline-cancel-btn" data-cancel-owner>Cancelar</button>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="admin-owner-item">
+        <div class="admin-owner-info">
+          <span class="owner-avatar-badge">0${index + 1}</span>
+          <div>
+            <b>${escapeHTML(owner.name)}</b>
+            <small>${assignedTasksCount} ${assignedTasksCount === 1 ? "tarea asociada" : "tareas asociadas"} · Sincronizado en vivo</small>
+          </div>
+        </div>
+        <div class="admin-owner-controls">
+          <button type="button" class="owner-edit-btn" data-edit-owner="${escapeHTML(owner.id)}" title="Editar nombre del encargado" aria-label="Editar ${escapeHTML(owner.name)}">✎</button>
+          <button type="button" class="field-delete-btn" data-delete-owner="${escapeHTML(owner.id)}" title="Eliminar encargado" aria-label="Eliminar ${escapeHTML(owner.name)}">🗑</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  container.querySelectorAll("[data-edit-owner]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      editingOwnerId = btn.dataset.editOwner;
+      renderAdminOwnersManager();
+      const input = $(`editOwnerInput_${editingOwnerId}`);
+      if (input) { input.focus(); input.select(); }
+    });
+  });
+
+  container.querySelectorAll("[data-cancel-owner]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      editingOwnerId = null;
+      renderAdminOwnersManager();
+    });
+  });
+
+  container.querySelectorAll("[data-save-owner]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.saveOwner;
+      const input = $(`editOwnerInput_${id}`);
+      const nextName = input ? input.value.trim() : "";
+      if (!nextName) { showToast("El nombre del encargado no puede estar vacío."); return; }
+      const target = ownersConfig.find(o => o.id === id);
+      if (!target) return;
+      const duplicate = ownersConfig.some(o => o.id !== id && o.name.toLowerCase() === nextName.toLowerCase());
+      if (duplicate) { showToast("Ya existe otro encargado con ese nombre."); return; }
+
+      const oldName = target.name;
+      target.name = nextName;
+      editingOwnerId = null;
+      await saveOwnersConfig();
+      await propagateOwnerRenameInFirestore(oldName, nextName);
+      showToast(`Encargado actualizado a "${nextName}".`);
+    });
+  });
+
+  container.querySelectorAll("[data-delete-owner]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (ownersConfig.length <= 1) {
+        showToast("Debe existir al menos un encargado en la plataforma.");
+        return;
+      }
+      const id = btn.dataset.deleteOwner;
+      const target = ownersConfig.find(o => o.id === id);
+      if (!target) return;
+      if (!confirm(`¿Desea eliminar al encargado "${target.name}"?`)) return;
+      ownersConfig = ownersConfig.filter(o => o.id !== id);
+      if (editingOwnerId === id) editingOwnerId = null;
+      await saveOwnersConfig();
+      showToast(`Encargado "${target.name}" eliminado.`);
+    });
+  });
+}
+
+$("addOwnerForm")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (profile?.role !== "admin") return;
+  const input = $("newOwnerName");
+  const name = input.value.trim();
+  if (!name) return;
+  if (ownersConfig.some(o => o.name.toLowerCase() === name.toLowerCase())) {
+    showToast("Ese encargado ya está registrado.");
+    return;
+  }
+  ownersConfig.push({
+    id: `encargado_${Date.now().toString(36)}`,
+    name
+  });
+  input.value = "";
+  await saveOwnersConfig();
+  showToast(`Encargado "${name}" agregado y sincronizado.`);
+});
+
+// ═══════════════════════════════════════════════════════════════
+// CONFIGURACIÓN DE CAMPOS DE INGRESO DE DATOS PPVG
+// ═══════════════════════════════════════════════════════════════
+const CORE_LOCKED_KEYS = ["area", "activity", "objective"];
+
+const DEFAULT_FORM_FIELDS = [
+  { key: "area", label: "Área estratégica del POA regional", type: "text", section: "strategic", wide: false, required: true, enabled: true, locked: true, isCustom: false, placeholder: "Escriba el área estratégica" },
+  { key: "activity", label: "Actividad", type: "textarea", section: "programming", wide: true, required: true, enabled: true, locked: true, isCustom: false, placeholder: "Describa claramente la actividad que se llevará a cabo" },
+  { key: "objective", label: "Objetivo específico o del producto", type: "textarea", section: "strategic", wide: true, required: true, enabled: true, locked: true, isCustom: false, placeholder: "Indique el resultado específico que se espera alcanzar" },
+  { key: "strategic", label: "Objetivos estratégicos", type: "textarea", section: "strategic", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "Describa los objetivos relacionados" },
+  { key: "strategicIndicator", label: "Indicador estratégico", type: "textarea", section: "strategic", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "Indicador estratégico" },
+  { key: "indicator", label: "Indicador", type: "textarea", section: "strategic", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "¿Cómo se medirá el cumplimiento?" },
+  { key: "goal", label: "Meta numérica", type: "number", section: "programming", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "0" },
+  { key: "quantity", label: "Cantidad de actividades", type: "number", section: "programming", wide: false, required: true, enabled: true, locked: false, isCustom: false, placeholder: "1" },
+  { key: "period", label: "Período de ejecución", type: "text", section: "programming", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "Ej. Febrero – diciembre" },
+  { key: "responsible", label: "Personas responsables", type: "text", section: "programming", wide: false, required: false, enabled: true, locked: false, isCustom: false, placeholder: "Nombre de las personas responsables" }
+];
+
+let formFieldsConfig = structuredClone(DEFAULT_FORM_FIELDS);
+let editingFieldKey = null;
+
+function getFieldLabel(key, fallback = "") {
+  const found = formFieldsConfig.find(f => f.key === key);
+  return found?.label || fallback || key;
+}
+
+function sanitizeFieldsList(rawList) {
+  if (!Array.isArray(rawList) || !rawList.length) return structuredClone(DEFAULT_FORM_FIELDS);
+  const map = new Map();
+  DEFAULT_FORM_FIELDS.filter(f => CORE_LOCKED_KEYS.includes(f.key)).forEach(core => {
+    const incoming = rawList.find(item => item && item.key === core.key);
+    map.set(core.key, {
+      ...core,
+      label: String(incoming?.label || core.label).trim() || core.label,
+      enabled: true,
+      locked: true,
+      isCustom: false
+    });
+  });
+  rawList.forEach(item => {
+    if (!item || !item.key || CORE_LOCKED_KEYS.includes(item.key)) return;
+    const baseDefault = DEFAULT_FORM_FIELDS.find(d => d.key === item.key);
+    const cleanLabel = String(item.label || baseDefault?.label || item.key).trim();
+    map.set(item.key, {
+      key: String(item.key),
+      label: cleanLabel || baseDefault?.label || item.key,
+      type: ["text", "textarea", "number"].includes(item.type) ? item.type : (baseDefault?.type || "text"),
+      section: ["strategic", "programming"].includes(item.section) ? item.section : (baseDefault?.section || "strategic"),
+      wide: item.type === "textarea" ? true : Boolean(item.wide ?? baseDefault?.wide),
+      required: Boolean(item.required ?? baseDefault?.required ?? false),
+      enabled: item.enabled !== false,
+      locked: false,
+      isCustom: baseDefault ? false : true,
+      placeholder: String(item.placeholder || baseDefault?.placeholder || `Ingrese ${cleanLabel || "el valor"}`)
+    });
+  });
+  return Array.from(map.values());
+}
+
+async function saveFormFieldsConfig() {
+  formFieldsConfig = sanitizeFieldsList(formFieldsConfig);
+  localStorage.setItem("ppvg_form_fields_config", JSON.stringify(formFieldsConfig));
+  renderAdminFieldsManager();
+  renderDynamicPlanFormFields();
+  renderPlans();
+  if (db && profile?.role === "admin") {
+    try {
+      await setDoc(doc(db, "ppvgSettings", "formFields"), {
+        fields: formFieldsConfig,
+        updatedAt: serverTimestamp(),
+        updatedBy: user?.uid || "admin"
+      });
+    } catch (error) {
+      console.warn("Guardado local aplicado; revise permisos de ppvgSettings en Firestore:", error);
+    }
+  }
+}
+
+async function loadFormFieldsConfig() {
+  try {
+    const localCached = localStorage.getItem("ppvg_form_fields_config");
+    if (localCached) formFieldsConfig = sanitizeFieldsList(JSON.parse(localCached));
+  } catch {}
+  if (db) {
+    try {
+      const snap = await getDoc(doc(db, "ppvgSettings", "formFields"));
+      if (snap.exists() && Array.isArray(snap.data().fields)) {
+        formFieldsConfig = sanitizeFieldsList(snap.data().fields);
+        localStorage.setItem("ppvg_form_fields_config", JSON.stringify(formFieldsConfig));
+      }
+    } catch (error) {
+      console.warn("Usando configuración de campos por defecto/local:", error);
+    }
+  }
+  renderAdminFieldsManager();
+  renderDynamicPlanFormFields();
+}
+
+function renderAdminFieldsManager() {
+  const container = $("adminFieldsList");
+  if (!container) return;
+  const typeNames = { text: "Texto corto", textarea: "Párrafo", number: "Numérico" };
+  const sectionNames = { strategic: "02 · Planeamiento estratégico", programming: "03 · Programación" };
+
+  container.innerHTML = formFieldsConfig.map(field => {
+    const isCore = CORE_LOCKED_KEYS.includes(field.key) || field.locked;
+    const isEditing = editingFieldKey === field.key;
+
+    if (isEditing) {
+      return `
+        <div class="admin-field-item ${field.enabled ? "" : "is-disabled"} ${isCore ? "is-locked" : ""}">
+          <div class="field-inline-edit">
+            <input type="text" id="editFieldInput_${escapeHTML(field.key)}" value="${escapeHTML(field.label)}" placeholder="Título del campo" maxlength="120">
+            <button type="button" class="inline-save-btn" data-save-field-title="${escapeHTML(field.key)}">Guardar</button>
+            <button type="button" class="inline-cancel-btn" data-cancel-field-title>Cancelar</button>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="admin-field-item ${field.enabled ? "" : "is-disabled"} ${isCore ? "is-locked" : ""}">
+        <div class="admin-field-info">
+          <div class="admin-field-title">
+            <b>${escapeHTML(field.label)}</b>
+            ${isCore ? '<span class="field-badge-core">🔒 Obligatorio</span>' : (field.isCustom ? '<span class="field-badge-custom">Personalizado</span>' : '')}
+          </div>
+          <span class="admin-field-meta">${typeNames[field.type] || "Texto"} · ${sectionNames[field.section] || "Formulario"} · Estado: <strong>${field.enabled ? "Activo" : "Inactivo"}</strong></span>
+        </div>
+        <div class="admin-field-controls">
+          <button type="button" class="field-edit-btn" data-edit-field-title="${escapeHTML(field.key)}" title="Editar título del campo" aria-label="Editar título de ${escapeHTML(field.label)}">✎</button>
+          <label class="field-switch" title="${isCore ? "Este campo principal no se puede desactivar" : "Activar o desactivar campo"}">
+            <input type="checkbox" data-toggle-field="${escapeHTML(field.key)}" ${field.enabled ? "checked" : ""} ${isCore ? "disabled" : ""}>
+            <span class="field-slider"></span>
+          </label>
+          ${isCore
+            ? '<span class="field-lock-icon" title="Campo protegido del sistema">🔒</span>'
+            : `<button type="button" class="field-delete-btn" data-delete-field="${escapeHTML(field.key)}" title="Eliminar campo" aria-label="Eliminar ${escapeHTML(field.label)}">🗑</button>`
+          }
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  container.querySelectorAll("[data-edit-field-title]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      editingFieldKey = btn.dataset.editFieldTitle;
+      renderAdminFieldsManager();
+      const input = $(`editFieldInput_${editingFieldKey}`);
+      if (input) { input.focus(); input.select(); }
+    });
+  });
+
+  container.querySelectorAll("[data-cancel-field-title]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      editingFieldKey = null;
+      renderAdminFieldsManager();
+    });
+  });
+
+  container.querySelectorAll("[data-save-field-title]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const key = btn.dataset.saveFieldTitle;
+      const input = $(`editFieldInput_${key}`);
+      const nextLabel = input ? input.value.trim() : "";
+      if (!nextLabel) {
+        showToast("El título del campo no puede quedar vacío.");
+        return;
+      }
+      const target = formFieldsConfig.find(f => f.key === key);
+      if (!target) return;
+      const duplicate = formFieldsConfig.some(f => f.key !== key && f.label.toLowerCase() === nextLabel.toLowerCase());
+      if (duplicate) {
+        showToast("Ya existe otro campo con ese mismo título.");
+        return;
+      }
+      target.label = nextLabel;
+      if (target.isCustom) {
+        target.placeholder = `Ingrese ${nextLabel.toLowerCase()}`;
+      }
+      editingFieldKey = null;
+      await saveFormFieldsConfig();
+      showToast(`Título actualizado a "${nextLabel}" y sincronizado en vivo.`);
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-field]").forEach(input => {
+    input.addEventListener("change", async () => {
+      const key = input.dataset.toggleField;
+      if (CORE_LOCKED_KEYS.includes(key)) { input.checked = true; return; }
+      const target = formFieldsConfig.find(f => f.key === key);
+      if (!target) return;
+      target.enabled = input.checked;
+      await saveFormFieldsConfig();
+      showToast(`Campo "${target.label}" ${target.enabled ? "activado" : "desactivado"}.`);
+    });
+  });
+
+  container.querySelectorAll("[data-delete-field]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const key = btn.dataset.deleteField;
+      if (CORE_LOCKED_KEYS.includes(key)) {
+        showToast("Los 3 campos principales no pueden eliminarse.");
+        return;
+      }
+      const target = formFieldsConfig.find(f => f.key === key);
+      if (!target) return;
+      if (!confirm(`¿Desea eliminar el campo "${target.label}" del formulario PPVG?`)) return;
+      formFieldsConfig = formFieldsConfig.filter(f => f.key !== key);
+      if (editingFieldKey === key) editingFieldKey = null;
+      await saveFormFieldsConfig();
+      showToast(`Campo "${target.label}" eliminado.`);
+    });
+  });
+}
+
+$("addFieldForm")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (profile?.role !== "admin") return;
+  const labelInput = $("newFieldLabel");
+  const typeInput = $("newFieldType");
+  const sectionInput = $("newFieldSection");
+  const label = labelInput.value.trim();
+  if (!label) return;
+
+  const exists = formFieldsConfig.some(f => f.label.toLowerCase() === label.toLowerCase());
+  if (exists) {
+    showToast("Ya existe un campo con ese nombre.");
+    return;
+  }
+
+  const slug = label.toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+  const key = `custom_${slug || "campo"}_${Date.now().toString(36)}`;
+  const type = typeInput.value;
+
+  formFieldsConfig.push({
+    key,
+    label,
+    type,
+    section: sectionInput.value,
+    wide: type === "textarea",
+    required: false,
+    enabled: true,
+    locked: false,
+    isCustom: true,
+    placeholder: `Ingrese ${label.toLowerCase()}`
+  });
+
+  labelInput.value = "";
+  await saveFormFieldsConfig();
+  showToast(`Campo "${label}" agregado y activado.`);
+});
+
+function renderDynamicPlanFormFields(currentValues = {}) {
+  const strategicGrid = $("dynamicStrategicGrid");
+  const programmingGrid = $("dynamicProgrammingGrid");
+  if (!strategicGrid || !programmingGrid) return;
+
+  const activeFields = formFieldsConfig.filter(f => f.enabled || CORE_LOCKED_KEYS.includes(f.key));
+  const strategicFields = activeFields.filter(f => f.section === "strategic");
+  const programmingFields = activeFields.filter(f => f.section === "programming");
+
+  $("sectionStrategicFields")?.classList.toggle("hide", strategicFields.length === 0);
+  $("sectionProgrammingFields")?.classList.toggle("hide", programmingFields.length === 0);
+
+  const buildFieldHTML = field => {
+    const val = currentValues[field.key] ?? (field.key === "quantity" ? 1 : (field.key === "goal" ? 0 : ""));
+    const wideClass = (field.wide || field.type === "textarea") ? ' class="wide"' : "";
+    const reqAttr = (field.required || CORE_LOCKED_KEYS.includes(field.key)) ? " required" : "";
+    const phAttr = field.placeholder ? ` placeholder="${escapeHTML(field.placeholder)}"` : "";
+
+    if (field.type === "textarea") {
+      return `<label${wideClass}>${escapeHTML(field.label)}<textarea id="dyn_${escapeHTML(field.key)}" data-field-key="${escapeHTML(field.key)}" rows="3"${phAttr}${reqAttr}>${escapeHTML(val)}</textarea></label>`;
+    }
+    if (field.type === "number") {
+      return `<label${wideClass}>${escapeHTML(field.label)}<input id="dyn_${escapeHTML(field.key)}" data-field-key="${escapeHTML(field.key)}" type="number" min="0" step="1" value="${escapeHTML(val)}"${phAttr}${reqAttr}></label>`;
+    }
+    return `<label${wideClass}>${escapeHTML(field.label)}<input id="dyn_${escapeHTML(field.key)}" data-field-key="${escapeHTML(field.key)}" type="text" value="${escapeHTML(val)}"${phAttr}${reqAttr}></label>`;
+  };
+
+  strategicGrid.innerHTML = strategicFields.map(buildFieldHTML).join("");
+  programmingGrid.innerHTML = programmingFields.map(buildFieldHTML).join("");
+}
+
+// ═══════════════════════════════════════════════════════════════
+// AUTENTICACIÓN E INICIALIZACIÓN FIREBASE
+// ═══════════════════════════════════════════════════════════════
 if (location.protocol === "file:") {
   $("loginMsg").textContent = "Esta aplicación debe abrirse desde un servidor local (por ejemplo, Live Server), no directamente como archivo.";
 } else if (firebaseReady) {
@@ -60,7 +584,10 @@ $("loginForm").addEventListener("submit", async event => {
     return;
   }
   const button = event.submitter || event.currentTarget.querySelector("button[type=submit]") || event.currentTarget.querySelector("button");
-  button.disabled = true; button.textContent = "Validando..."; $("loginMsg").textContent = "";
+  const originalHTML = button.innerHTML;
+  button.disabled = true;
+  button.innerHTML = "<span>Validando acceso...</span><b>⟳</b>";
+  $("loginMsg").textContent = "";
   try { await signInWithEmailAndPassword(auth, $("email").value.trim(), $("password").value); }
   catch (error) {
     $("loginMsg").textContent = ({
@@ -68,12 +595,16 @@ $("loginForm").addEventListener("submit", async event => {
       "auth/too-many-requests": "Demasiados intentos. Espere e inténtelo nuevamente.",
       "auth/network-request-failed": "No se pudo conectar a Firebase."
     })[error.code] || "No fue posible iniciar sesión.";
-  } finally { button.disabled = false; button.textContent = "Ingresar"; }
+  } finally {
+    button.disabled = false;
+    button.innerHTML = originalHTML;
+  }
 });
 
 async function startApp() {
   showApp();
   applySettings();
+  await Promise.all([loadFormFieldsConfig(), loadOwnersConfig()]);
   const name = profile.displayName || user.email?.split("@")[0] || "Usuario";
   const initials = name.split(/[ ._-]/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join("") || "U";
   $("accountName").textContent = name;
@@ -92,13 +623,11 @@ async function startApp() {
   document.querySelectorAll(".admin-only").forEach(element => element.classList.toggle("hide", !isAdmin));
   if (isAdmin) {
     await loadRegionalUsers();
-    // Restablecer el filtro al entrar con Administración, incluso tras cambiar de cuenta.
     $("regionFilter").disabled = false;
     $("regionFilter").innerHTML = '<option value="all">Todas las direcciones</option>' + Object.entries(REGIONS).map(([key, label]) => `<option value="${key}">${label}</option>`).join("");
     $("regionFilter").value = "all";
     $("trackingSubtitle").textContent = "Vista consolidada de los avances de las cuatro Direcciones Regionales.";
   } else {
-    // Limpiar filtro y fijarlo únicamente a la región de la cuenta regional.
     $("regionFilter").innerHTML = `<option value="${profile.region}">${REGIONS[profile.region]}</option>`;
     $("regionFilter").value = profile.region;
     $("regionFilter").disabled = true;
@@ -114,7 +643,6 @@ async function startApp() {
   startRealtimeSync();
   if (isAdmin) renderAdminPanel();
 }
-
 
 const DEFAULT_SETTINGS = { density: "comfortable", textSize: "normal", homePage: "home" };
 function settingsStorageKey() { return `ppvg_preferences_${user?.uid || "guest"}`; }
@@ -169,8 +697,20 @@ function updateSyncStatus(state, message = "") {
   if (state === "live") $("settingsLastSync").textContent = new Date().toLocaleTimeString("es-CR", {hour:"2-digit", minute:"2-digit"});
 }
 
+function scrollToTopOnTabChange(targetPage) {
+  try { window.scrollTo({ top: 0, left: 0, behavior: "instant" }); }
+  catch { window.scrollTo(0, 0); }
+  document.documentElement.scrollTop = 0;
+  document.body.scrollTop = 0;
+  const mainEl = document.querySelector("main");
+  if (mainEl) mainEl.scrollTop = 0;
+  const contentEl = document.querySelector(".content");
+  if (contentEl) contentEl.scrollTop = 0;
+  if (targetPage) targetPage.scrollTop = 0;
+  document.querySelectorAll(".planning-sheet-wrap").forEach(wrap => { wrap.scrollTop = 0; });
+}
+
 function navigate(page) {
-  // Las secciones administrativas nunca deben abrirse desde una cuenta regional.
   if (["admin", "settings"].includes(page) && profile?.role !== "admin") page = "home";
   document.querySelectorAll(".page").forEach(element => element.classList.remove("active"));
   const target = $("page-" + page); if (!target) return; target.classList.add("active");
@@ -180,7 +720,13 @@ function navigate(page) {
     if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
   });
   $("crumb").textContent = ({ home: "Inicio", plans: "PPVG", tracking: "Seguimiento de PPVG", settings: "Ajustes", admin: "Administración" })[page];
+  if (page === "admin" && profile?.role === "admin") {
+    renderAdminOwnersManager();
+    renderAdminFieldsManager();
+  }
   setSidebarOpen(false);
+  scrollToTopOnTabChange(target);
+  requestAnimationFrame(() => scrollToTopOnTabChange(target));
 }
 document.querySelectorAll(".nav").forEach(button => button.addEventListener("click", () => navigate(button.dataset.page)));
 document.querySelectorAll("[data-go]").forEach(button => button.addEventListener("click", () => navigate(button.dataset.go)));
@@ -203,7 +749,6 @@ document.addEventListener("keydown", event => { if (event.key === "Escape") setS
 window.addEventListener("resize", () => { if (window.innerWidth > 760) setSidebarOpen(false); });
 $("logout").onclick = async () => {
   stopRealtimeSync();
-  // Evita que filtros de la sesión anterior queden visualmente activos al cambiar de cuenta.
   if ($("regionFilter")) { $("regionFilter").disabled = false; $("regionFilter").value = "all"; }
   if ($("moduleFilter")) $("moduleFilter").value = "all";
   const search = $("trackingSearch"); if (search) search.value = "";
@@ -222,10 +767,23 @@ function showToast(message) {
 function assignmentId(planId, region) { return `${planId}_${region}`; }
 
 async function loadRegionalUsers() {
+  // El directorio se obtiene directamente de Firestore; no depende de Cloud Functions.
+  // Se conserva porque el formulario de tareas lo utiliza para asignar responsables específicos.
   try {
-    const snapshot = await getDocs(query(collection(db, "users"), where("role", "==", "regional")));
-    regionalUsers = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
-  } catch (error) { console.warn("No se pudo cargar el directorio regional", error); regionalUsers = []; }
+    if (!db || profile?.role !== "admin") {
+      regionalUsers = [];
+      return;
+    }
+    const snapshot = await getDocs(collection(db, "users"));
+    regionalUsers = snapshot.docs
+      .map(item => ({ id: item.id, ...item.data() }))
+      .filter(item => String(item.role || "").trim().toLowerCase() === "regional")
+      .sort((a, b) => String(a.region || "").localeCompare(String(b.region || "")) ||
+        String(a.displayName || a.name || "").localeCompare(String(b.displayName || b.name || "")));
+  } catch (error) {
+    console.error("No se pudo cargar el directorio regional desde Firestore:", error);
+    regionalUsers = [];
+  }
 }
 
 async function loadAll() {
@@ -250,24 +808,105 @@ async function loadAll() {
 
 function renderPlans() {
   const search = $("planSearch").value.toLowerCase().trim();
-  const filtered = plans.filter(plan => [plan.area, plan.strategic, plan.goal, plan.strategicIndicator, plan.objective, plan.indicator, plan.quantity, plan.activity, plan.period, plan.responsible, plan.module].some(value => String(value || "").toLowerCase().includes(search)));
+  const filtered = plans.filter(plan => {
+    const dynamicValues = formFieldsConfig.map(f => plan[f.key]);
+    return [plan.module, ...dynamicValues].some(value => String(value || "").toLowerCase().includes(search));
+  });
+  const colArea = getFieldLabel("area", "Área estratégica");
+  const colActivity = getFieldLabel("activity", "Actividad");
+  const colObjective = getFieldLabel("objective", "Objetivo / producto");
+
   $("planCount").textContent = `${filtered.length} ${filtered.length === 1 ? "registro" : "registros"}`;
-  $("plansBody").innerHTML = filtered.length ? `<table class="planning-table compact-planning"><thead><tr><th class="row-num">#</th><th>Área estratégica</th><th>Actividad</th><th>Objetivo / producto</th><th>Detalles</th></tr></thead><tbody>${filtered.map((plan,index) => `<tr class="planning-row"><td class="row-num">${index+1}</td><td class="cell-area">${escapeHTML(plan.area || "—")}<span class="sheet-module">${escapeHTML(plan.module || plan.planModule || "PPVG")}</span></td><td class="cell-activity">${escapeHTML(plan.activity || "—")}</td><td class="cell-objective">${escapeHTML(plan.objective || "—")}</td><td class="sheet-actions"><button class="sheet-more detail-button" type="button" data-sheet-details="${escapeHTML(plan.id)}">Ver detalles</button></td></tr>`).join("")}</tbody></table>` : '<div class="empty-state"><strong>No se encontraron tareas</strong><p>Pruebe con otro término o revise la planificación registrada.</p></div>';
+  $("plansBody").innerHTML = filtered.length ? `<table class="planning-table compact-planning"><thead><tr><th class="row-num">#</th><th>${escapeHTML(colArea)}</th><th>${escapeHTML(colActivity)}</th><th>${escapeHTML(colObjective)}</th><th>Detalles</th></tr></thead><tbody>${filtered.map((plan,index) => `<tr class="planning-row"><td class="row-num">${index+1}</td><td class="cell-area">${escapeHTML(plan.area || "—")}<span class="sheet-module">${escapeHTML(plan.module || plan.planModule || ownersConfig[0]?.name || "PPVG")}</span></td><td class="cell-activity">${escapeHTML(plan.activity || "—")}</td><td class="cell-objective">${escapeHTML(plan.objective || "—")}</td><td class="sheet-actions"><button class="sheet-more detail-button" type="button" data-sheet-details="${escapeHTML(plan.id)}">Ver detalles</button></td></tr>`).join("")}</tbody></table>` : '<div class="empty-state"><strong>No se encontraron tareas</strong><p>Pruebe con otro término o revise la planificación registrada.</p></div>';
   document.querySelectorAll("[data-sheet-details]").forEach(button => button.addEventListener("click", () => openPlanDetails(button.dataset.sheetDetails)));
 }
+
+async function deletePlanRecord(id, drawerEl = null) {
+  if (profile?.role !== "admin") {
+    showToast("Solo Administración puede eliminar registros de PPVG.");
+    return;
+  }
+  const plan = plans.find(item => item.id === id);
+  if (!plan) return;
+  const label = plan.activity || plan.area || "este registro PPVG";
+  if (!confirm(`¿Desea eliminar permanentemente "${label}" y sus asignaciones/seguimientos asociados? Esta acción no se puede deshacer.`)) {
+    return;
+  }
+
+  const deleteBtn = drawerEl?.querySelector("[data-drawer-delete]");
+  if (deleteBtn) {
+    deleteBtn.disabled = true;
+    deleteBtn.textContent = "Eliminando...";
+  }
+
+  try {
+    const relatedAssignments = assignments.filter(item => item.planId === id);
+    const extraSnap = await getDocs(query(collection(db, "ppvgAssignments"), where("planId", "==", id)));
+    const assignmentIds = new Set([
+      ...relatedAssignments.map(a => a.id),
+      ...extraSnap.docs.map(d => d.id)
+    ]);
+
+    const batch = writeBatch(db);
+    assignmentIds.forEach(assignId => {
+      batch.delete(doc(db, "ppvgAssignments", assignId));
+      batch.delete(doc(db, "ppvgTracking", assignId));
+    });
+    batch.delete(doc(db, "ppvgPlans", id));
+    await batch.commit();
+
+    plans = plans.filter(item => item.id !== id);
+    assignments = assignments.filter(item => item.planId !== id && !assignmentIds.has(item.id));
+    tracking = tracking.filter(item => item.planId !== id && !assignmentIds.has(item.id));
+    realtimeProgress = realtimeProgress.filter(item => item.planId !== id && !assignmentIds.has(item.id));
+
+    if (drawerEl) drawerEl.classList.remove("open");
+    renderPlans();
+    renderTracking();
+    if (profile?.role === "admin") {
+      renderAdminPanel();
+      renderAdminOwnersManager();
+    }
+    showToast("Datos de PPVG eliminados correctamente.");
+  } catch (error) {
+    console.error("Error al eliminar registro PPVG:", error);
+    showToast(error.message || "No se pudo eliminar el registro. Revise los permisos de Firestore.");
+    if (deleteBtn) {
+      deleteBtn.disabled = false;
+      deleteBtn.innerHTML = `<span aria-hidden="true">🗑</span><span>Eliminar PPVG</span>`;
+    }
+  }
+}
+
 function openPlanDetails(id) {
   const plan = plans.find(item => item.id === id); if (!plan) return;
   const regionItems = assignments.filter(item => item.planId === id);
   const regions = regionItems.map(item => REGIONS[item.region] || item.region);
   const regionTags = regions.length ? regions.map(name => `<span class="sheet-chip">${escapeHTML(name)}</span>`).join(" ") : `<span class="sheet-chip muted">Sin asignar</span>`;
-  const detailFields = [
-    ["Área estratégica del POA",plan.area], ["Objetivo específico / producto",plan.objective], ["Objetivos estratégicos",plan.strategic],
-    ["Indicador",plan.indicator], ["Indicador estratégico",plan.strategicIndicator], ["Cantidad de actividades",plan.quantity],
-    ["Meta numérica",plan.goal], ["Período de ejecución",plan.period], ["Responsables",plan.responsible]
-  ];
+
+  const visibleFields = formFieldsConfig.filter(f => f.enabled || (plan[f.key] !== undefined && plan[f.key] !== ""));
+  const strategicFields = visibleFields.filter(f => f.section === "strategic");
+  const programmingFields = visibleFields.filter(f => f.section === "programming");
+
+  const renderFieldCards = list => list.map(f => {
+    const val = plan[f.key];
+    const displayVal = (val === undefined || val === null || val === "") ? "—" : val;
+    return `<div class="drawer-field"><label>${escapeHTML(f.label)}</label><p>${escapeHTML(displayVal)}</p></div>`;
+  }).join("");
+
   let drawer=document.getElementById("planDetailsDrawer"); if(!drawer){drawer=document.createElement("div");drawer.id="planDetailsDrawer";document.body.appendChild(drawer);}
-  drawer.innerHTML=`<div class="detail-backdrop" data-close-drawer></div><aside class="detail-drawer"><div class="drawer-top"><div><span class="sheet-module">${escapeHTML(plan.module || plan.planModule || "PPVG")}</span><h2>${escapeHTML(plan.activity || "Actividad sin título")}</h2></div><button type="button" class="drawer-close" data-close-drawer aria-label="Cerrar">×</button></div><div class="drawer-content"><section class="drawer-section"><h3>Identificación</h3><div class="drawer-grid">${detailFields.slice(0,3).map(([label,value])=>`<div class="drawer-field"><label>${label}</label><p>${escapeHTML(value || "—")}</p></div>`).join("")}</div></section><section class="drawer-section"><h3>Indicadores y metas</h3><div class="drawer-grid">${detailFields.slice(3,7).map(([label,value])=>`<div class="drawer-field"><label>${label}</label><p>${escapeHTML(value ?? "—")}</p></div>`).join("")}</div></section><section class="drawer-section"><h3>Ejecución</h3><div class="drawer-grid">${detailFields.slice(7).map(([label,value])=>`<div class="drawer-field"><label>${label}</label><p>${escapeHTML(value || "—")}</p></div>`).join("")}</div></section><section class="drawer-section"><h3>Asignación</h3><div class="drawer-field"><label>Direcciones Regionales</label><div>${regionTags}</div></div><div class="drawer-field"><label>Personas asignadas</label><p>${escapeHTML(regionItems.flatMap(item=>item.targetUserNames||[]).filter(Boolean).join(", ") || "Asignación por Dirección Regional")}</p></div></section></div><div class="drawer-footer">${profile.role === "admin" ? `<button class="primary-btn" type="button" data-drawer-edit="${escapeHTML(plan.id)}">Editar planeamiento</button>` : ""}</div></aside>`;
-  drawer.classList.add("open"); drawer.querySelectorAll("[data-close-drawer]").forEach(el=>el.addEventListener("click",()=>drawer.classList.remove("open"))); const edit=drawer.querySelector("[data-drawer-edit]");if(edit)edit.addEventListener("click",()=>{drawer.classList.remove("open");editPlan(id);});
+  const adminFooterButtons = profile?.role === "admin"
+    ? `<button class="drawer-delete-btn" type="button" data-drawer-delete="${escapeHTML(plan.id)}"><span aria-hidden="true">🗑</span><span>Eliminar PPVG</span></button><div class="drawer-footer-actions"><button class="primary" type="button" data-drawer-edit="${escapeHTML(plan.id)}">Editar planeamiento</button></div>`
+    : "";
+  drawer.innerHTML=`<div class="detail-backdrop" data-close-drawer></div><aside class="detail-drawer"><div class="drawer-top"><div><span class="sheet-module">${escapeHTML(plan.module || plan.planModule || ownersConfig[0]?.name || "PPVG")}</span><h2>${escapeHTML(plan.activity || "Actividad sin título")}</h2></div><button type="button" class="drawer-close" data-close-drawer aria-label="Cerrar">×</button></div><div class="drawer-content"><section class="drawer-section"><h3>Planeamiento estratégico</h3><div class="drawer-grid">${renderFieldCards(strategicFields)}</div></section><section class="drawer-section"><h3>Programación y ejecución</h3><div class="drawer-grid">${renderFieldCards(programmingFields)}</div></section><section class="drawer-section"><h3>Asignación</h3><div class="drawer-field"><label>Direcciones Regionales</label><div>${regionTags}</div></div><div class="drawer-field"><label>Personas asignadas</label><p>${escapeHTML(regionItems.flatMap(item=>item.targetUserNames||[]).filter(Boolean).join(", ") || "Asignación por Dirección Regional")}</p></div></section></div><div class="drawer-footer">${adminFooterButtons}</div></aside>`;
+  drawer.classList.add("open");
+  const drawerContent = drawer.querySelector(".drawer-content");
+  if (drawerContent) drawerContent.scrollTop = 0;
+  drawer.querySelectorAll("[data-close-drawer]").forEach(el=>el.addEventListener("click",()=>drawer.classList.remove("open")));
+  const del = drawer.querySelector("[data-drawer-delete]");
+  if (del) del.addEventListener("click", () => deletePlanRecord(id, drawer));
+  const edit = drawer.querySelector("[data-drawer-edit]");
+  if (edit) edit.addEventListener("click", () => { drawer.classList.remove("open"); editPlan(id); });
 }
 $("planSearch").addEventListener("input", renderPlans);
 
@@ -276,16 +915,19 @@ function renderRegionChoices(selected = []) {
     <label class="region-choice"><input type="checkbox" value="${key}" ${selected.includes(key) ? "checked" : ""}><span>${label}</span></label>`).join("");
 }
 function resetPlanForm() {
-  $("planForm").reset(); $("planId").value = ""; $("planModule").value = "PPVG"; renderRegionChoices(); renderPeopleChoices();
+  $("planForm").reset(); $("planId").value = "";
+  renderPlanOwnerSelect(ownersConfig[0]?.name || "");
+  renderDynamicPlanFormFields();
+  renderRegionChoices(); renderPeopleChoices();
   $("planMsg").textContent = ""; $("planModalTitle").textContent = "Nueva tarea PPVG";
 }
-$("newPlan").onclick = () => { resetPlanForm(); $("planModal").classList.remove("hide"); };
+$("newPlan").onclick = () => { resetPlanForm(); $("planModal").classList.remove("hide"); updatePlanFormVisualProgress(); };
 function renderPeopleChoices(selected = {}) {
   const box = $("peopleAssignment");
   if (!box) return;
   const checkedRegions = [...$("assignmentBuilder").querySelectorAll("input:checked")].map(input => input.value);
   if (!checkedRegions.length) { box.innerHTML = '<p class="people-help">Seleccione primero una Dirección Regional para ver sus personas.</p>'; return; }
-  const relevant = regionalUsers.filter(person => checkedRegions.includes(person.region));
+  const relevant = regionalUsers.filter(person => checkedRegions.includes(person.region) && person.accountStatus !== "suspended");
   if (!relevant.length) { box.innerHTML = '<p class="people-help">No se encontraron cuentas regionales en el directorio de usuarios. Si no selecciona personas, la tarea se asignará a toda la Dirección.</p>'; return; }
   const selectedIds = selected.ids || [];
   box.innerHTML = `<div class="people-head"><b>👥 Destinatarios específicos (opcional)</b><small>Si deja esto vacío, la tarea queda asignada a toda la dirección seleccionada.</small></div>` +
@@ -295,12 +937,13 @@ $("assignmentBuilder").addEventListener("change", () => { const ids = [...$("peo
 
 function editPlan(id) {
   const plan = plans.find(item => item.id === id); if (!plan) return;
-  resetPlanForm(); $("planModalTitle").textContent = "Editar tarea PPVG"; $("planId").value = id; $("planModule").value = plan.module || "PPVG";
-  const fields = ["area", "strategic", "goal", "strategicIndicator", "objective", "indicator", "quantity", "activity", "period", "responsible"];
-  fields.forEach(field => $(field).value = plan[field] ?? "");
+  resetPlanForm(); $("planModalTitle").textContent = "Editar tarea PPVG"; $("planId").value = id;
+  renderPlanOwnerSelect(plan.module || ownersConfig[0]?.name || "");
+  renderDynamicPlanFormFields(plan);
   renderRegionChoices(assignments.filter(item => item.planId === id).map(item => item.region));
   renderPeopleChoices({ ids: [...new Set(assignments.filter(item => item.planId === id).flatMap(item => item.targetUserIds || []))] });
   $("planModal").classList.remove("hide");
+  updatePlanFormVisualProgress();
 }
 
 $("planForm").addEventListener("submit", async event => {
@@ -310,13 +953,30 @@ $("planForm").addEventListener("submit", async event => {
   const targetUserIds = [...$("peopleAssignment").querySelectorAll("input:checked")].map(input => input.value);
   const module = $("planModule").value;
   if (!selectedRegions.length) { $("planMsg").textContent = "Seleccione al menos una Dirección Regional para dar seguimiento."; return; }
+
   const data = {
-    module, area: $("area").value.trim(), strategic: $("strategic").value.trim(), goal: Number($("goal").value || 0),
-    strategicIndicator: $("strategicIndicator").value.trim(), objective: $("objective").value.trim(),
-    indicator: $("indicator").value.trim(), quantity: Number($("quantity").value || 0), activity: $("activity").value.trim(),
-    period: $("period").value.trim(), responsible: $("responsible").value.trim(), updatedAt: serverTimestamp(), updatedBy: user.uid
+    module,
+    updatedAt: serverTimestamp(),
+    updatedBy: user.uid
   };
-  const button = $("savePlan"); button.disabled = true; button.textContent = "Guardando...";
+
+  document.querySelectorAll("#planForm [data-field-key]").forEach(el => {
+    const key = el.dataset.fieldKey;
+    const fieldDef = formFieldsConfig.find(f => f.key === key);
+    if (fieldDef?.type === "number") {
+      data[key] = Number(el.value || 0);
+    } else {
+      data[key] = el.value.trim();
+    }
+  });
+
+  if (data.quantity === undefined) data.quantity = Number(data.goal || 1);
+  if (data.goal === undefined) data.goal = 0;
+
+  const button = $("savePlan");
+  const originalHTML = button.innerHTML;
+  button.disabled = true;
+  button.innerHTML = "<span>Guardando...</span><b>⟳</b>";
   try {
     let planId = id;
     if (id) await updateDoc(doc(db, "ppvgPlans", id), data);
@@ -337,7 +997,10 @@ $("planForm").addEventListener("submit", async event => {
     $("planModal").classList.add("hide"); showToast(id ? "Tarea actualizada y sincronizando" : "Tarea creada y asignada");
   } catch (error) {
     console.error(error); $("planMsg").textContent = error.message || "No se pudo guardar. Revise los permisos de Firestore.";
-  } finally { button.disabled = false; button.textContent = "Guardar tarea"; }
+  } finally {
+    button.disabled = false;
+    button.innerHTML = originalHTML;
+  }
 });
 
 function stopRealtimeSync() { realtimeUnsubscribers.forEach(unsubscribe => { try { unsubscribe(); } catch {} }); realtimeUnsubscribers = []; }
@@ -352,9 +1015,31 @@ function startRealtimeSync() {
     updateSyncStatus("live");
     const progressById = new Map(realtimeProgress.map(row => [row.id, row]));
     tracking = assignments.map(assignment => ({ ...assignment, ...(progressById.get(assignment.id) || { periodOne: 0, periodTwo: 0, notes: "" }) }));
+    renderTrackingModuleFilter();
     renderPlans(); renderTracking();
-    if (profile.role === "admin") renderAdminPanel();
+    if (profile.role === "admin") {
+      renderAdminPanel();
+      if (editingOwnerId === null) renderAdminOwnersManager();
+    }
   };
+  realtimeUnsubscribers.push(onSnapshot(doc(db, "ppvgSettings", "formFields"), snap => {
+    if (snap.exists() && Array.isArray(snap.data().fields)) {
+      formFieldsConfig = sanitizeFieldsList(snap.data().fields);
+      localStorage.setItem("ppvg_form_fields_config", JSON.stringify(formFieldsConfig));
+      if (editingFieldKey === null) renderAdminFieldsManager();
+      if ($("planModal")?.classList.contains("hide")) renderDynamicPlanFormFields();
+      renderPlans();
+    }
+  }, () => {}));
+  realtimeUnsubscribers.push(onSnapshot(doc(db, "ppvgSettings", "owners"), snap => {
+    if (snap.exists() && Array.isArray(snap.data().owners)) {
+      ownersConfig = sanitizeOwnersList(snap.data().owners);
+      localStorage.setItem("ppvg_owners_config", JSON.stringify(ownersConfig));
+      if (editingOwnerId === null) renderAdminOwnersManager();
+      if ($("planModal")?.classList.contains("hide")) renderPlanOwnerSelect();
+      renderTrackingModuleFilter();
+    }
+  }, () => {}));
   realtimeUnsubscribers.push(onSnapshot(collection(db, "ppvgPlans"), snapshot => {
     plans = snapshot.docs.map(item => ({ id: item.id, ...item.data() })); plansReady = true; refresh();
   }, error => { console.error("Realtime ppvgPlans", error); updateSyncStatus("error", "No se pudo sincronizar la planificación."); showToast("No se pudo sincronizar la planificación."); }));
@@ -376,7 +1061,6 @@ function getAdminTaskStatus(item) {
 
 function renderAdminPanel() {
   if (profile?.role !== "admin") return;
-
   const progressById = new Map(realtimeProgress.map(row => [row.id, row]));
   const rows = assignments.map(assignment => ({
     ...assignment,
@@ -395,8 +1079,12 @@ function renderAdminPanel() {
   $("adminInProgressCount").textContent = counts.inProgress;
   $("adminCompletedCount").textContent = counts.completed;
   $("adminProgressCount").textContent = realtimeProgress.length;
-  $("adminUserCount").textContent = regionalUsers.length;
-  $("adminOverallProgress").textContent = percentage(counts.achieved, counts.goal) + "%";
+  const overallRate = percentage(counts.achieved, counts.goal);
+  if ($("adminTotalGoal")) $("adminTotalGoal").textContent = counts.goal.toLocaleString("es-CR");
+  if ($("adminTotalAchievedCaption")) {
+    $("adminTotalAchievedCaption").textContent = `${counts.achieved.toLocaleString("es-CR")} de ${counts.goal.toLocaleString("es-CR")} ${counts.goal === 1 ? "actividad" : "actividades"} (${overallRate}%)`;
+  }
+  $("adminOverallProgress").textContent = overallRate + "%";
 
   $("adminRegionOverview").innerHTML = Object.entries(REGIONS).map(([key, label]) => {
     const regionalRows = rows.filter(row => row.region === key);
@@ -418,20 +1106,42 @@ function renderAdminPanel() {
     </article>`;
   }).join("");
 }
+
 function downloadBlob(content, filename, type) {
-  const blob = new Blob([content], { type }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = filename; a.click(); URL.revokeObjectURL(url);
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
+
 function exportAdminCsv() {
   if (profile?.role !== "admin") return;
-  const columns = ["Tarea","Encargado","Direccion Regional","Meta","Periodo I","Periodo II","Avance anual","Observaciones","Responsables","Periodo ejecucion"];
-  const rows = tracking.map(row => [row.activity,row.module,REGIONS[row.region] || row.region,row.goal,row.periodOne || 0,row.periodTwo || 0,Number(row.periodOne || 0)+Number(row.periodTwo || 0),row.notes,row.responsible,row.period]);
-  const csv = [columns,...rows].map(row => row.map(value => `"${String(value ?? "").replace(/"/g,'""')}"`).join(";")).join("\r\n");
-  downloadBlob("\ufeff"+csv, `PPVG_reporte_${new Date().toISOString().slice(0,10)}.csv`, "text/csv;charset=utf-8"); showToast("Reporte CSV descargado.");
+  const columns = ["Tarea", "Encargado", "Direccion Regional", "Meta", "Periodo I", "Periodo II", "Avance anual", "Observaciones", "Responsables", "Periodo ejecucion"];
+  const rows = tracking.map(row => [
+    row.activity,
+    row.module,
+    REGIONS[row.region] || row.region,
+    row.goal,
+    row.periodOne || 0,
+    row.periodTwo || 0,
+    Number(row.periodOne || 0) + Number(row.periodTwo || 0),
+    row.notes,
+    row.responsible,
+    row.period
+  ]);
+  const csv = [columns, ...rows].map(row => row.map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(";")).join("\n");
+  downloadBlob("\uFEFF" + csv, `PPVG_reporte_${new Date().toISOString().slice(0, 10)}.csv`, "text/csv;charset=utf-8");
+  showToast("Reporte CSV descargado.");
 }
+
 function exportAdminJson() {
   if (profile?.role !== "admin") return;
-  const backup = { exportedAt: new Date().toISOString(), exportedBy: user.uid, plans, assignments, tracking, regionalUsers };
-  downloadBlob(JSON.stringify(backup,null,2), `PPVG_respaldo_${new Date().toISOString().slice(0,10)}.json`, "application/json"); showToast("Respaldo JSON descargado.");
+  const backup = { exportedAt: new Date().toISOString(), exportedBy: user.uid, plans, assignments, tracking, regionalUsers, formFieldsConfig, ownersConfig };
+  downloadBlob(JSON.stringify(backup, null, 2), `PPVG_respaldo_${new Date().toISOString().slice(0, 10)}.json`, "application/json");
+  showToast("Respaldo JSON descargado.");
 }
 
 async function loadTracking() {
@@ -444,11 +1154,7 @@ async function loadTracking() {
     return { ...assignment, ...(progressSnapshot.exists() ? progressSnapshot.data() : { periodOne: 0, periodTwo: 0, notes: "" }) };
   }));
   tracking = rows;
-  const moduleSelect = $("moduleFilter");
-  const currentModule = moduleSelect.value || "all";
-  const modules = [...new Set(rows.map(row => row.module || "PPVG"))].sort();
-  moduleSelect.innerHTML = '<option value="all">Todos los encargados</option>' + modules.map(m => `<option value="${escapeHTML(m)}">${escapeHTML(m)}</option>`).join("");
-  if (modules.includes(currentModule)) moduleSelect.value = currentModule;
+  renderTrackingModuleFilter();
   renderTracking();
 }
 
@@ -460,9 +1166,9 @@ function renderTracking() {
   const selectedRegion = $("regionFilter").value;
   const selectedModule = $("moduleFilter").value;
   let rows = tracking.filter(item => profile.role !== "admin" ? (item.region === profile.region && (!item.targetedToSpecificPeople || (item.targetUserIds || []).includes(user.uid))) : (selectedRegion === "all" || item.region === selectedRegion));
-  if (selectedModule !== "all") rows = rows.filter(item => (item.module || "PPVG") === selectedModule);
+  if (selectedModule !== "all") rows = rows.filter(item => (item.module || "") === selectedModule);
   const search = ($("trackingSearch")?.value || "").toLowerCase().trim();
-  if (search) rows = rows.filter(item => [item.activity, item.objective, item.regionName, REGIONS[item.region]].some(value => String(value || "").toLowerCase().includes(search)));
+  if (search) rows = rows.filter(item => [item.activity, item.objective, item.module, item.regionName, REGIONS[item.region]].some(value => String(value || "").toLowerCase().includes(search)));
   const totals = rows.reduce((sum, item) => {
     sum.goal += Number(item.goal || 0); sum.one += Number(item.periodOne || 0); sum.two += Number(item.periodTwo || 0); return sum;
   }, { goal: 0, one: 0, two: 0 });
@@ -477,7 +1183,7 @@ function renderTracking() {
     const p1 = percentage(one, goal), p2 = percentage(two, goal), pa = percentage(annual, goal);
     return `<article class="tracking-card">
       <div class="tracking-card-top">
-        <div><span class="eyebrow">${escapeHTML(REGIONS[item.region] || item.region)} · META ${goal}</span>
+        <div><span class="eyebrow">${escapeHTML(REGIONS[item.region] || item.region)} · ${escapeHTML(item.module || "PPVG")} · META ${goal}</span>
           <h3>${escapeHTML(item.activity || "Actividad sin título")}</h3>
           <p class="tracking-objective">${escapeHTML(item.objective || "Sin objetivo específico registrado.")}</p>
           <div class="tracking-meta"><span class="tag tag-blue">${goal} actividades previstas</span><span class="tag ${pa >= 100 ? "tag-green" : "tag-muted"}">${pa}% de avance anual</span></div>
@@ -502,6 +1208,7 @@ function renderTracking() {
   }
   document.querySelectorAll("[data-progress]").forEach(button => button.addEventListener("click", () => editProgress(button.dataset.progress)));
 }
+
 function editProgress(id) {
   const item = tracking.find(row => row.id === id); if (!item) return;
   const plan = plans.find(row => row.id === item.planId) || {};
@@ -509,18 +1216,13 @@ function editProgress(id) {
     const result = plan[key] ?? item[key];
     return result === undefined || result === null || result === "" ? fallback : result;
   };
+  const activeDynamicFields = formFieldsConfig
+    .filter(f => f.enabled || (plan[f.key] !== undefined && plan[f.key] !== ""))
+    .map(f => [f.label, value(f.key)]);
+
   const detailFields = [
-    ["Encargado", value("module", "PPVG")],
-    ["Área estratégica del POA regional", value("area")],
-    ["Objetivos estratégicos", value("strategic")],
-    ["Meta numérica", value("goal", item.goal ?? 0)],
-    ["Indicador estratégico", value("strategicIndicator")],
-    ["Objetivo específico o del producto", value("objective")],
-    ["Indicador", value("indicator")],
-    ["Cantidad de actividades", value("quantity")],
-    ["Período de ejecución", value("period")],
-    ["Actividad", value("activity", item.activity || "—")],
-    ["Responsables", value("responsible")],
+    ["Encargado", value("module", ownersConfig[0]?.name || "PPVG")],
+    ...activeDynamicFields,
     ["Dirección Regional asignada", REGIONS[item.region] || item.region || "—"]
   ];
   $("progressId").value = id;
@@ -551,14 +1253,11 @@ function updatePreview() {
     $("progressLimitHint").textContent = over ? `Se excede la meta por ${total-goal}. Ajuste los valores para poder guardar.` : `Puede registrar ${remaining} actividad${remaining===1?"":"es"} más entre ambos períodos. El total no puede superar la meta.`;
     $("progressLimitHint").classList.toggle("over-limit",over);
   }
-  // Mantiene el límite disponible del otro período como guía del control numérico.
   $("progressOne").max = String(Math.max(0,goal-two));
   $("progressTwo").max = String(Math.max(0,goal-one));
   const save = $("progressForm").querySelector("button.primary");
   if(save && profile.role === "regional") save.disabled = over;
 }
-// Los campos de avance aceptan exclusivamente dígitos: bloquea teclas no numéricas
-// y limpia también el contenido pegado o introducido desde teclados móviles.
 ["progressOne", "progressTwo"].forEach(id => {
   const field = $(id);
   field.addEventListener("beforeinput", event => {
@@ -589,3 +1288,85 @@ $("progressForm").addEventListener("submit", async event => {
     $("progressModal").classList.add("hide"); showToast("Seguimiento actualizado correctamente");
   } catch (error) { console.error(error); $("progressMsg").textContent = "No se pudo guardar. Verifique las reglas de Firestore."; }
 });
+
+// ═══════════════════════════════════════════════════════════════
+// INTERACTIVIDAD VISUAL DEL FORMULARIO PPVG (#planModal)
+// ═══════════════════════════════════════════════════════════════
+function updatePlanFormVisualProgress() {
+  const modal = $("planModal");
+  if (!modal || modal.classList.contains("hide")) return;
+
+  const ownerOk = Boolean($("planModule")?.value?.trim());
+  const dynInputs = [...document.querySelectorAll("#planForm [data-field-key]")];
+  const filledDyn = dynInputs.filter(el => String(el.value || "").trim().length > 0).length;
+  const selectedRegions = [...document.querySelectorAll("#assignmentBuilder input:checked")];
+  const regionsOk = selectedRegions.length > 0;
+
+  const s1 = $("statusSection01");
+  if (s1) {
+    s1.textContent = ownerOk ? "Listo" : "Pendiente";
+    s1.classList.toggle("is-ready", ownerOk);
+  }
+
+  const s2 = $("statusSection02");
+  const stratInputs = [...document.querySelectorAll("#dynamicStrategicGrid [data-field-key]")];
+  const stratFilled = stratInputs.filter(el => String(el.value || "").trim().length > 0).length;
+  if (s2) {
+    s2.textContent = stratInputs.length ? `${stratFilled}/${stratInputs.length} campos` : "Listo";
+    s2.classList.toggle("is-ready", stratInputs.length > 0 && stratFilled === stratInputs.length);
+  }
+
+  const s3 = $("statusSection03");
+  const progInputs = [...document.querySelectorAll("#dynamicProgrammingGrid [data-field-key]")];
+  const progFilled = progInputs.filter(el => String(el.value || "").trim().length > 0).length;
+  if (s3) {
+    s3.textContent = progInputs.length ? `${progFilled}/${progInputs.length} campos` : "Listo";
+    s3.classList.toggle("is-ready", progInputs.length > 0 && progFilled === progInputs.length);
+  }
+
+  const s4 = $("statusSection04");
+  if (s4) {
+    s4.textContent = `${selectedRegions.length} ${selectedRegions.length === 1 ? "región" : "regiones"}`;
+    s4.classList.toggle("is-ready", regionsOk);
+  }
+
+  const completedSections = [
+    ownerOk,
+    stratInputs.length === 0 || stratFilled > 0,
+    progInputs.length === 0 || progFilled > 0,
+    regionsOk
+  ].filter(Boolean).length;
+
+  const badge = $("planCompletionBadge");
+  if (badge) {
+    badge.textContent = `${completedSections}/4 secciones · ${filledDyn}/${dynInputs.length} campos`;
+  }
+}
+
+document.querySelectorAll("[data-jump-section]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const targetId = btn.dataset.jumpSection;
+    const targetEl = $(targetId);
+    document.querySelectorAll(".plan-stepper .step-pill").forEach(pill => {
+      pill.classList.toggle("active", pill === btn);
+    });
+    if (targetEl && !targetEl.classList.contains("hide")) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  });
+});
+
+$("selectAllRegionsBtn")?.addEventListener("click", () => {
+  document.querySelectorAll("#assignmentBuilder input[type='checkbox']").forEach(cb => { cb.checked = true; });
+  $("assignmentBuilder")?.dispatchEvent(new Event("change"));
+  updatePlanFormVisualProgress();
+});
+
+$("clearRegionsBtn")?.addEventListener("click", () => {
+  document.querySelectorAll("#assignmentBuilder input[type='checkbox']").forEach(cb => { cb.checked = false; });
+  $("assignmentBuilder")?.dispatchEvent(new Event("change"));
+  updatePlanFormVisualProgress();
+});
+
+$("planForm")?.addEventListener("input", updatePlanFormVisualProgress);
+$("planForm")?.addEventListener("change", updatePlanFormVisualProgress);
