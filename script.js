@@ -922,16 +922,49 @@ function resetPlanForm() {
   $("planMsg").textContent = ""; $("planModalTitle").textContent = "Nueva tarea PPVG";
 }
 $("newPlan").onclick = () => { resetPlanForm(); $("planModal").classList.remove("hide"); updatePlanFormVisualProgress(); };
+function normalizeAssignmentLabel(value) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function isGenericRegionalProfile(person) {
+  // La casilla de región ya incluye a toda la Dirección Regional.
+  // No repetimos aquí los perfiles genéricos que representan a esa misma Dirección.
+  const name = normalizeAssignmentLabel(person.displayName || person.name || "");
+  const region = normalizeAssignmentLabel(REGIONS[person.region] || person.region || "");
+  if (!name) return true;
+  if (["cuenta regional", "perfil regional", "regional", "direccion regional"].includes(name)) return true;
+  if (region && (name === `direccion regional de ${region}` || name === `direccion regional ${region}` || name === region)) return true;
+  return false;
+}
+
 function renderPeopleChoices(selected = {}) {
   const box = $("peopleAssignment");
   if (!box) return;
   const checkedRegions = [...$("assignmentBuilder").querySelectorAll("input:checked")].map(input => input.value);
-  if (!checkedRegions.length) { box.innerHTML = '<p class="people-help">Seleccione primero una Dirección Regional para ver sus personas.</p>'; return; }
-  const relevant = regionalUsers.filter(person => checkedRegions.includes(person.region) && person.accountStatus !== "suspended");
-  if (!relevant.length) { box.innerHTML = '<p class="people-help">No se encontraron cuentas regionales en el directorio de usuarios. Si no selecciona personas, la tarea se asignará a toda la Dirección.</p>'; return; }
-  const selectedIds = selected.ids || [];
-  box.innerHTML = `<div class="people-head"><b>👥 Destinatarios específicos (opcional)</b><small>Si deja esto vacío, la tarea queda asignada a toda la dirección seleccionada.</small></div>` +
-    relevant.map(person => `<label class="person-choice"><input type="checkbox" value="${escapeHTML(person.id)}" ${selectedIds.includes(person.id) ? "checked" : ""}><span><b>${escapeHTML(person.displayName || person.name || person.email || "Cuenta regional")}</b><small>${escapeHTML(REGIONS[person.region] || person.region || "Dirección")}${person.email ? ` · ${escapeHTML(person.email)}` : ""}</small></span></label>`).join("");
+  if (!checkedRegions.length) {
+    box.innerHTML = '<p class="people-help"></p>';
+    return;uales
+  }
+
+  // Las cuentas genéricas de cada Dirección no se vuelven a mostrar como personas:
+  // al marcar la región ya quedan incluidas. Aquí solo aparecen personas identificables.
+  const candidates = regionalUsers.filter(person =>
+    checkedRegions.includes(person.region) &&
+    person.accountStatus !== "suspended" &&
+    !isGenericRegionalProfile(person)
+  );
+  const seen = new Set();
+  const relevant = candidates.filter(person => {
+    const key = `${person.region}|${normalizeAssignmentLabel(person.displayName || person.name || person.email)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+ 
+  box.innerHTML = heading + relevant.map(person =>
+    `<label class="person-choice"><input type="checkbox" value="${escapeHTML(person.id)}" ${selectedIds.includes(person.id) ? "checked" : ""}><span><b>${escapeHTML(person.displayName || person.name || person.email || "Persona regional")}</b><small>${escapeHTML(REGIONS[person.region] || person.region || "Dirección")}${person.email ? ` · ${escapeHTML(person.email)}` : ""}</small></span></label>`
+  ).join("");
 }
 $("assignmentBuilder").addEventListener("change", () => { const ids = [...$("peopleAssignment").querySelectorAll("input:checked")].map(input => input.value); renderPeopleChoices({ ids }); });
 
